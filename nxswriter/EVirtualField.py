@@ -292,7 +292,10 @@ class EVirtualDataMap(FElement):
         if shape:
             self.__vmap["shape"] = shape
         key = self.__getKey()
-        if key:
+        if key and (not self.source or self.strategy != "STEP"
+                    or any(ky is not None for ky in key)):
+            # maps of STEP datasources without selections are placed
+            # one after another, i.e. by the counter of the field layout
             self.__vmap["key"] = key
         srcshape = self.__getSourceShape()
         if srcshape is not None:

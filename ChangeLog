@@ -1,3 +1,7 @@
+2026-12-04 Jan Kotanski <jankotan@gmail.com>
+	* place maps of STEP datasources without selections one after another in virtual fields, e.g. frames referenced by value references of dynamic components (#252)
+	* tagged as 3.27.1
+
 2026-11-28 Jan Kotanski <jankotan@gmail.com>
 	* use database and password keywords of MySQL connections, deprecated db and passwd are used for old MySQLdb versions
 	* accept type names of the pninexus xml builder, e.g. float64, f64, ui32, bool_t, str

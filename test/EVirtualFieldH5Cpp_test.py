@@ -54,6 +54,12 @@ from nxswriter.H5Elements import EFile
 
 from nxstools import filewriter as FileWriter
 from nxstools import h5cppwriter as H5CppWriter
+from nxswriter.TangoDataWriter import TangoDataWriter
+
+try:
+    import h5py
+except Exception:
+    h5py = None
 
 
 # from  xml.sax import SAXParseException
@@ -1633,6 +1639,111 @@ class EVirtualFieldH5CppTest(unittest.TestCase):
         self._nxFile2.close()
         os.remove(self._fname)
         os.remove(self._fname2)
+
+    # map key test
+    # \brief STEP maps without selections are placed one after another
+    def test_map_step_key(self):
+        fun = sys._getframe().f_code.co_name
+        print("Run: %s.%s() " % (self.__class__.__name__, fun))
+        for strategy, selection, source, key in [
+                ("STEP", False, True, None),
+                ("FINAL", False, True, [None, None, None]),
+                ("INIT", False, True, [None, None, None]),
+                ("STEP", True, True, [None, "2", None]),
+                # maps with a target attribute instead of a datasource
+                ("STEP", False, False, [None, None, None])]:
+            vf = EVirtualField(self._vattrs, None)
+            vf.appendVmap = lambda *args: None
+            vm = EVirtualDataMap({}, vf)
+            if source:
+                vm.source = TstDataSource()
+            dm = EDimensions({"rank": "3"}, vm)
+            for ind, val in enumerate([1, 3, 4]):
+                di = EDim({"index": str(ind + 1), "value": str(val)}, dm)
+                self.assertEqual(di.store(""), None)
+            self.assertEqual(dm.store(""), None)
+            if selection:
+                vm.setSelection("2", "2")
+            vm.strategy = strategy
+            vm.store("")
+            vmap = vm._EVirtualDataMap__vmap
+            self.assertEqual(vmap["shape"], [1, 3, 4])
+            if key is None:
+                self.assertTrue("key" not in vmap)
+            else:
+                self.assertEqual(vmap["key"], key)
+
+    # VDS test
+    # \brief frames referenced by STEP values of a CLIENT datasource
+    def test_createVDS_step_map_frames(self):
+        fun = sys._getframe().f_code.co_name
+        print("Run: %s.%s() " % (self.__class__.__name__, fun))
+        if not FileWriter.writer.is_vds_supported():
+            print("Skip the test: VDS not supported")
+            return
+        if h5py is None:
+            print("Skip the test: h5py not available")
+            return
+        writer = "h5py" \
+            if FileWriter.writer.__name__.endswith("h5pywriter") else "h5cpp"
+        xml = """<definition>
+  <group type="NXentry" name="entry1">
+    <vds type="NX_UINT16" name="image">
+      <dimensions rank="3"/>
+      <map>
+        <dimensions rank="3">
+          <dim index="1" value="1"/>
+          <dim index="2" value="3"/>
+          <dim index="3" value="4"/>
+        </dimensions>
+        <strategy mode="STEP"/>
+        <datasource name="image" type="CLIENT">
+          <record name="image"/>
+        </datasource>
+      </map>
+    </vds>
+  </group>
+</definition>"""
+        frames = [np.arange(12, dtype="uint16").reshape(3, 4) + 100 * i
+                  for i in range(4)]
+        base = "%s/%s%s" % (os.getcwd(), self.__class__.__name__, fun)
+        fname = "%s.h5" % base
+        srcnames = ["%s_src%s.h5" % (base, i) for i in range(len(frames))]
+        try:
+            # frames in 2D and 3D datasets of detector files
+            for srcrank in [2, 3]:
+                if os.path.exists(fname):
+                    os.remove(fname)
+                for sname, frame in zip(srcnames, frames):
+                    with h5py.File(sname, "w") as fl:
+                        fl.create_dataset(
+                            "entry/data/data",
+                            data=frame if srcrank == 2
+                            else frame[np.newaxis])
+                tdw = TangoDataWriter()
+                tdw.writer = writer
+                tdw.fileName = fname
+                tdw.openFile()
+                tdw.xmlsettings = xml
+                tdw.jsonrecord = "{}"
+                tdw.openEntry()
+                for sname in srcnames:
+                    tdw.record(json.dumps({"data": {
+                        "image": "h5file://%s::/entry/data/data" % sname}}))
+                tdw.closeEntry()
+                tdw.closeFile()
+
+                with h5py.File(fname, "r") as fl:
+                    image = fl["entry1/image"]
+                    self.assertTrue(image.is_virtual)
+                    self.assertEqual(image.shape, (4, 3, 4))
+                    self.assertEqual(image.dtype, np.dtype("uint16"))
+                    self.assertTrue(
+                        (image[()] == np.array(frames)).all())
+        finally:
+            for name in [fname] + srcnames:
+                if os.path.exists(name):
+                    os.remove(name)
 
 
 if __name__ == '__main__':
