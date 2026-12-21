@@ -139,7 +139,7 @@ class SimpleServerSetUp(object):
         print("tearing down ...")
         delete_server(self.new_device_info_writer.server)
         with subprocess.Popen(
-                "ps -ef | grep 'SimpleServer.py %s' | grep -v grep" %
+                "ps -efww | grep 'SimpleServer.py %s' | grep -v grep" %
                 self.instance,
                 stdout=subprocess.PIPE, shell=True) as proc:
 
