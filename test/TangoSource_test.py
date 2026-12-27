@@ -20,6 +20,7 @@
 # unittests for field Tags running Tango Server
 #
 import unittest
+from unittest.mock import patch
 import os
 import sys
 import random
@@ -91,6 +92,28 @@ class pool(object):
         self.counter = 0
 
 # test fixture
+
+
+class TangoSourceClientTest(unittest.TestCase):
+
+    @patch("nxswriter.TangoSource.socket")
+    @patch("nxswriter.TangoSource.ProxyTools.proxySetup")
+    def test_getData_client_fqdn(self, proxy_setup, socket):
+        proxy_setup.return_value.get_db_host.return_value = "db"
+        socket.getfqdn.side_effect = lambda host: host + ".example.org"
+        ds = TangoSource()
+        ds.setup("<datasource><record name='ScalarLong'/>"
+                 "<device name='sys/test/1' hostname='alias' port='10000' "
+                 "group='__CLIENT__'/></datasource>")
+
+        short = "db:10000/sys/test/1/scalarlong"
+        full = "db.example.org:10000/sys/test/1/scalarlong"
+        for data, expected in (({full: 42}, 42),
+                               ({short: 17}, 17),
+                               ({short: 17, full: 42}, 42)):
+            with self.subTest(data=data):
+                ds.setJSON({"data": data})
+                self.assertEqual(ds.getData()["value"], expected)
 
 
 class TangoSourceTest(unittest.TestCase):
