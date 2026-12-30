@@ -23,6 +23,10 @@ import unittest
 import os
 import sys
 import struct
+import tempfile
+from contextlib import closing
+
+import h5py
 
 try:
     from TstDataSource import TstDataSource
@@ -1547,6 +1551,34 @@ class ELinkH5PYTest(unittest.TestCase):
 
         self._nxFile.close()
         os.remove(self._fname)
+
+    def test_createLink_external_single_slash(self):
+        # The detector may finish writing after the scan file is closed.
+        with tempfile.TemporaryDirectory() as folder:
+            scan = os.path.join(folder, "scan.h5")
+            detector = os.path.join(folder, "detector.h5")
+            groups = TNObject()
+            TNObject("local_entry", "NXentry", groups)
+            with closing(FileWriter.create_file(scan)) as writer:
+                efile = EFile({}, None, writer.root())
+                link = ELink({"name": "counts",
+                              "target": "detector.h5:/entry/data/counts"},
+                             efile)
+                link.createLink(groups)
+
+            # Check the stored link itself before its target exists.
+            with h5py.File(scan, "r") as master:
+                external = master.get("counts", getlink=True)
+                self.assertIsInstance(external, h5py.ExternalLink)
+                self.assertEqual(external.filename, "detector.h5")
+                self.assertEqual(external.path, "entry/data/counts")
+                with self.assertRaises(KeyError):
+                    master["counts"]
+
+            with h5py.File(detector, "w") as data:
+                data["entry/data/counts"] = [2, 5, 3]
+            with h5py.File(scan, "r") as master:
+                self.assertEqual(master["counts"][...].tolist(), [2, 5, 3])
 
     # default constructor test
     # \brief It tests default settings
