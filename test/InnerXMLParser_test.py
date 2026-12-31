@@ -24,6 +24,7 @@ import sys
 import struct
 
 from xml import sax
+from xml.etree import ElementTree
 
 from nxswriter.InnerXMLParser import InnerXMLHandler
 
@@ -105,6 +106,19 @@ class InnerXMLParserTest(unittest.TestCase):
         self.assertEqual(el.xml[2], '</datasource>')
 
         self.assertEqual(parser.getContentHandler(), handler)
+
+    def test_whitespace_character_references(self):
+        parser = sax.make_parser()
+        handler = sax.ContentHandler()
+        el = InnerXMLHandler(parser, handler, "datasource", {"type": "CLIENT"})
+        parser.setContentHandler(el)
+        parser.parse(StringIO(
+            '<record name="detector&#9;A&#10;B&#13;C">a&#13;b</record>'))
+        el.endElement("datasource")
+
+        record = ElementTree.fromstring("".join(el.xml)).find("record")
+        self.assertEqual(record.get("name"), "detector\tA\nB\rC")
+        self.assertEqual(record.text, "a\rb")
 
     # constructor test
     # \brief It tests default settings

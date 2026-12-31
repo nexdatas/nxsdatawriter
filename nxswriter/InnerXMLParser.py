@@ -68,8 +68,9 @@ class InnerXMLHandler(sax.ContentHandler):
         :returns: converted text with special characters
         :rtype: :obj:`str`
         """
+        # XML parsers normalize literal carriage returns to line feeds.
         return string.replace("&", "&amp;").\
-            replace("<", "&lt;").replace(">", "&gt;")
+            replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;")
 
     def __replaceAttr(self, string):
         """ replaces characters not allowed in  xml attribute values
@@ -79,8 +80,9 @@ class InnerXMLHandler(sax.ContentHandler):
         :returns: converted text with special characters
         :rtype: :obj: `str`
         """
+        # Literal tabs and line feeds in attributes become spaces on reparse.
         return self.__replace(string).replace("\"", "&quot;").\
-            replace("'", "&apos;")
+            replace("'", "&apos;").replace("\t", "&#9;").replace("\n", "&#10;")
 
     def __openTag(self, name, attrs, eol=False):
         """ creates opening tag
