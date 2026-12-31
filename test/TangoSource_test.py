@@ -20,7 +20,7 @@
 # unittests for field Tags running Tango Server
 #
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 import os
 import sys
 import random
@@ -46,7 +46,8 @@ except Exception:
 
 
 from nxswriter.TangoSource import DataSource
-from nxswriter.TangoSource import TangoSource, clientKeys
+from nxswriter.TangoSource import TangoSource, clientKeys, \
+    _getfqdn
 from nxswriter.TangoSource import TgMember
 from nxswriter.TangoSource import TgGroup
 from nxswriter.TangoSource import TgDevice
@@ -130,10 +131,37 @@ class TangoSourceClientSourceTest(unittest.TestCase):
            "</datasource>")
     POOL = "tango://haspp08mono.desy.de:10000/expchan/" \
         "tangoattributectctrl/35/value"
+    OWN = "haspp08mono:10000/p08/eurotherm2604/01/temperature"
 
-    @patch("nxswriter.TangoSource.socket")
-    def test_clientKeys(self, socket):
-        socket.getfqdn.side_effect = lambda host: host + ".desy.de"
+    def setUp(self):
+        _getfqdn.cache_clear()
+        patchers = [
+            patch("nxswriter.TangoSource.socket"),
+            patch("nxswriter.TangoSource.ProxyTools.proxySetup"),
+            patch("nxswriter.TangoSource.TgMember")]
+        self.socket, self.proxy_setup, self.member = [
+            pt.start() for pt in patchers]
+        for pt in patchers:
+            self.addCleanup(pt.stop)
+        self.addCleanup(_getfqdn.cache_clear)
+        self.socket.getfqdn.side_effect = lambda host: host + ".desy.de"
+        self.proxy_setup.return_value.get_db_host.return_value = \
+            "haspp08mono"
+        # the value read from the device
+        self.member.return_value.getValue.return_value = {"value": 7}
+
+    def source(self, xml=None, streams=None):
+        ds = TangoSource(streams=streams)
+        ds.setup(xml or self.XML)
+        return ds
+
+    def value(self, ds, local, glob=None):
+        self.member.return_value.getData.reset_mock()
+        ds.setJSON({"data": glob} if glob is not None else None,
+                   {"data": local} if local is not None else None)
+        return ds.getData()["value"]
+
+    def test_clientKeys(self):
         keys = clientKeys(
             "haspp08mono:10000/expchan/tangoattributectctrl/35/Value")
         for key in (
@@ -141,58 +169,116 @@ class TangoSourceClientSourceTest(unittest.TestCase):
                 "haspp08mono:10000/expchan/tangoattributectctrl/35/value",
                 "tango://haspp08mono:10000/expchan/"
                 "tangoattributectctrl/35/value",
-                self.POOL):
+                self.POOL,
+                # the device without the attribute
+                "tango://haspp08mono.desy.de:10000/expchan/"
+                "tangoattributectctrl/35"):
             self.assertIn(key, keys)
         self.assertEqual(len(keys), len(set(keys)))
         # a full host name and tango:// in the source
         keys = clientKeys(
             "tango://haspp08mono.desy.de:10000/motor/omsvme58_exp/4/position")
         self.assertIn("haspp08mono:10000/motor/omsvme58_exp/4/position", keys)
-        # no host
+        # no host: the host of the device
+        keys = clientKeys("motor/omsvme58_exp/4/Position",
+                          "haspp08mono", "10000")
+        self.assertIn("tango://haspp08mono.desy.de:10000/motor/omsvme58_exp"
+                      "/4/position", keys)
+        self.assertIn("motor/omsvme58_exp/4/Position", keys)
+        # no host at all
         self.assertEqual(clientKeys("motor/omsvme58_exp/4/Position")[:2],
                          ["motor/omsvme58_exp/4/Position",
                           "tango://motor/omsvme58_exp/4/Position"])
 
-    @patch("nxswriter.TangoSource.TgMember")
-    @patch("nxswriter.TangoSource.socket")
-    @patch("nxswriter.TangoSource.ProxyTools.proxySetup")
-    def test_getData_clientsource(self, proxy_setup, socket, member):
-        proxy_setup.return_value.get_db_host.return_value = "haspp08mono"
-        socket.getfqdn.side_effect = lambda host: host + ".desy.de"
-        member.return_value.getValue.return_value = {"value": 7}
-        ds = TangoSource()
-        ds.setup(self.XML)
+    def test_getData_clientsource(self):
+        ds = self.source()
         self.assertEqual(ds.clientsources, [
             "haspp08mono:10000/expchan/tangoattributectctrl/35/Value"])
-        own = "haspp08mono:10000/p08/eurotherm2604/01/temperature"
         for data, expected, read in (
                 # scan: the value of the pool element
                 ({self.POOL: 42}, 42, False),
                 ({self.POOL[8:]: 43}, 43, False),
                 # the pool element before the own client key
-                ({own: 17, self.POOL: 42}, 42, False),
-                ({own: 17}, 17, False),
+                ({self.OWN: 17, self.POOL: 42}, 42, False),
+                ({self.OWN: 17}, 17, False),
                 # INIT/FINAL without a value: the device read directly
                 ({}, 7, True),
                 ({"other": 1}, 7, True)):
             with self.subTest(data=data):
-                member.return_value.getData.reset_mock()
-                ds.setJSON({"data": data})
-                self.assertEqual(ds.getData()["value"], expected)
+                self.assertEqual(self.value(ds, data), expected)
                 self.assertEqual(
-                    member.return_value.getData.called, read)
+                    self.member.return_value.getData.called, read)
 
-    @patch("nxswriter.TangoSource.socket")
-    @patch("nxswriter.TangoSource.ProxyTools.proxySetup")
-    def test_getData_clientsource_without_client_group(
-            self, proxy_setup, socket):
+    def test_step_before_global(self):
+        ds = self.source()
+        # a static value of the global data does not hide the step value
+        self.assertEqual(self.value(ds, {self.OWN: 17}, {self.POOL: 1.0}), 17)
+        self.assertEqual(
+            self.value(ds, {self.POOL[8:]: 3}, {self.POOL: 1.0}), 3)
+        # the global value without a step value
+        self.assertEqual(self.value(ds, {}, {self.POOL: 1.0}), 1.0)
+
+    def test_device_key(self):
+        ds = self.source()
+        self.assertEqual(self.value(ds, {self.POOL.rpartition("/")[0]: 4}), 4)
+
+    def test_placeholders(self):
+        ds = self.source()
+        # failed reads of the scan: the next key or the device
+        self.assertEqual(self.value(ds, {self.POOL: float("nan")}), 7)
+        self.assertTrue(self.member.return_value.getData.called)
+        self.assertEqual(self.value(ds, {self.POOL: None, self.OWN: 17}), 17)
+        # strings, e.g. value references, are passed on
+        self.assertEqual(self.value(ds, {self.POOL: "h5file://f.h5::/d"}),
+                         "h5file://f.h5::/d")
+
+    def test_conversion_warning(self):
+        streams = MagicMock()
+        ds = self.source(streams=streams)
+        self.assertEqual(self.value(ds, {self.POOL: {"a": 1}}), 7)
+        self.assertTrue(self.member.return_value.getData.called)
+        self.assertTrue(streams.warn.called)
+        self.assertIn(self.POOL, streams.warn.call_args[0][0])
+
+    def test_source_without_host(self):
+        ds = self.source(self.XML.replace(
+            "source='haspp08mono:10000/", "source='"))
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+
+    def test_without_client_group(self):
         # the client source works also without the __CLIENT__ group
-        proxy_setup.return_value.get_db_host.return_value = "haspp08mono"
-        socket.getfqdn.side_effect = lambda host: host + ".desy.de"
-        ds = TangoSource()
-        ds.setup(self.XML.replace(" group='__CLIENT__'", ""))
-        ds.setJSON({"data": {self.POOL: 5}})
-        self.assertEqual(ds.getData()["value"], 5)
+        ds = self.source(self.XML.replace(" group='__CLIENT__'", ""))
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+
+    def test_no_eager_device_and_group(self):
+        ds = self.source(self.XML.replace("__CLIENT__", "g1"))
+        # no connection in setup and no tango group
+        self.proxy_setup.assert_not_called()
+        self.assertIsNone(ds.group)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+        self.proxy_setup.assert_not_called()
+        # the device connected and read only without a scan value
+        self.assertEqual(self.value(ds, {}), 7)
+        self.proxy_setup.assert_called()
+        # without a client source as before
+        self.proxy_setup.reset_mock()
+        ds = self.source(self.XML.replace("__CLIENT__", "g1").replace(
+            "<client source='haspp08mono:10000/expchan/"
+            "tangoattributectctrl/35/Value'/>", ""))
+        self.proxy_setup.assert_called()
+        self.assertEqual(ds.group, "g1")
+
+    def test_fqdn_cached(self):
+        self.source()
+        self.source()
+        calls = [c for c in self.socket.getfqdn.call_args_list
+                 if c[0][0] == "haspp08mono"]
+        # once in clientKeys, the own client keys as before in setup
+        self.assertLessEqual(len(calls), 3)
+        self.socket.getfqdn.reset_mock()
+        clientKeys("haspp08mono:10000/a/b/c/d")
+        clientKeys("haspp08mono:10000/a/b/c/e")
+        self.socket.getfqdn.assert_not_called()
 
 
 class TangoSourceTest(unittest.TestCase):
