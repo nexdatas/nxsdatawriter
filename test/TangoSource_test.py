@@ -46,7 +46,7 @@ except Exception:
 
 
 from nxswriter.TangoSource import DataSource
-from nxswriter.TangoSource import TangoSource
+from nxswriter.TangoSource import TangoSource, clientKeys
 from nxswriter.TangoSource import TgMember
 from nxswriter.TangoSource import TgGroup
 from nxswriter.TangoSource import TgDevice
@@ -114,6 +114,85 @@ class TangoSourceClientTest(unittest.TestCase):
             with self.subTest(data=data):
                 ds.setJSON({"data": data})
                 self.assertEqual(ds.getData()["value"], expected)
+
+
+class TangoSourceClientSourceTest(unittest.TestCase):
+    """ <client source="..."/>: a scan value with the key of the client
+    source, e.g. of the Sardana pool element, instead of reading the device
+    directly, e.g. at INIT or FINAL """
+
+    XML = ("<datasource type='TANGO' name='temp_ap'>"
+           "<device name='p08/eurotherm2604/01' member='attribute' "
+           "hostname='haspp08mono' port='10000' group='__CLIENT__'/>"
+           "<record name='Temperature'/>"
+           "<client source='haspp08mono:10000/expchan/"
+           "tangoattributectctrl/35/Value'/>"
+           "</datasource>")
+    POOL = "tango://haspp08mono.desy.de:10000/expchan/" \
+        "tangoattributectctrl/35/value"
+
+    @patch("nxswriter.TangoSource.socket")
+    def test_clientKeys(self, socket):
+        socket.getfqdn.side_effect = lambda host: host + ".desy.de"
+        keys = clientKeys(
+            "haspp08mono:10000/expchan/tangoattributectctrl/35/Value")
+        for key in (
+                "haspp08mono:10000/expchan/tangoattributectctrl/35/Value",
+                "haspp08mono:10000/expchan/tangoattributectctrl/35/value",
+                "tango://haspp08mono:10000/expchan/"
+                "tangoattributectctrl/35/value",
+                self.POOL):
+            self.assertIn(key, keys)
+        self.assertEqual(len(keys), len(set(keys)))
+        # a full host name and tango:// in the source
+        keys = clientKeys(
+            "tango://haspp08mono.desy.de:10000/motor/omsvme58_exp/4/position")
+        self.assertIn("haspp08mono:10000/motor/omsvme58_exp/4/position", keys)
+        # no host
+        self.assertEqual(clientKeys("motor/omsvme58_exp/4/Position")[:2],
+                         ["motor/omsvme58_exp/4/Position",
+                          "tango://motor/omsvme58_exp/4/Position"])
+
+    @patch("nxswriter.TangoSource.TgMember")
+    @patch("nxswriter.TangoSource.socket")
+    @patch("nxswriter.TangoSource.ProxyTools.proxySetup")
+    def test_getData_clientsource(self, proxy_setup, socket, member):
+        proxy_setup.return_value.get_db_host.return_value = "haspp08mono"
+        socket.getfqdn.side_effect = lambda host: host + ".desy.de"
+        member.return_value.getValue.return_value = {"value": 7}
+        ds = TangoSource()
+        ds.setup(self.XML)
+        self.assertEqual(ds.clientsources, [
+            "haspp08mono:10000/expchan/tangoattributectctrl/35/Value"])
+        own = "haspp08mono:10000/p08/eurotherm2604/01/temperature"
+        for data, expected, read in (
+                # scan: the value of the pool element
+                ({self.POOL: 42}, 42, False),
+                ({self.POOL[8:]: 43}, 43, False),
+                # the pool element before the own client key
+                ({own: 17, self.POOL: 42}, 42, False),
+                ({own: 17}, 17, False),
+                # INIT/FINAL without a value: the device read directly
+                ({}, 7, True),
+                ({"other": 1}, 7, True)):
+            with self.subTest(data=data):
+                member.return_value.getData.reset_mock()
+                ds.setJSON({"data": data})
+                self.assertEqual(ds.getData()["value"], expected)
+                self.assertEqual(
+                    member.return_value.getData.called, read)
+
+    @patch("nxswriter.TangoSource.socket")
+    @patch("nxswriter.TangoSource.ProxyTools.proxySetup")
+    def test_getData_clientsource_without_client_group(
+            self, proxy_setup, socket):
+        # the client source works also without the __CLIENT__ group
+        proxy_setup.return_value.get_db_host.return_value = "haspp08mono"
+        socket.getfqdn.side_effect = lambda host: host + ".desy.de"
+        ds = TangoSource()
+        ds.setup(self.XML.replace(" group='__CLIENT__'", ""))
+        ds.setJSON({"data": {self.POOL: 5}})
+        self.assertEqual(ds.getData()["value"], 5)
 
 
 class TangoSourceTest(unittest.TestCase):

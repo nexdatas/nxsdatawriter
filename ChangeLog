@@ -1,3 +1,6 @@
+2026-12-31 Jan Kotanski <jankotan@gmail.com>
+	* add the client tag of TANGO datasources, i.e. <client source="..."/>: a value of a scan with the key of the client source, e.g. of the Sardana pool element reading the same attribute, otherwise the device is read directly, e.g. at INIT or FINAL
+
 2026-12-21 Jan Kotanski <jankotan@gmail.com>
 	* find the test servers to kill with unlimited ps width (ps -efww): with COLUMNS set, e.g. by readline in pytest, ps -ef cut the command lines at 80 characters, so that the servers were not found and left running
 

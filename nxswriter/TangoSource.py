@@ -110,6 +110,42 @@ class ProxyTools(object):
         return not failed
 
 
+def clientKeys(source):
+    """ JSON keys of a client source, e.g. of a Sardana pool element:
+    with and without 'tango://', with the given, the short and the full
+    host name, and with the attribute name in lower case
+
+    :param source: client source,
+        e.g. haspp08mono:10000/expchan/tangoattributectctrl/35/value
+    :type source: :obj:`str`
+    :returns: JSON keys
+    :rtype: :obj:`list` <:obj:`str`>
+    """
+    src = source.strip()
+    if src.lower().startswith("tango://"):
+        src = src[8:]
+    first, sep, rest = src.partition("/")
+    names = [src]
+    if sep and ":" in first:
+        hostname, _, port = first.partition(":")
+        short = hostname.split(".")[0]
+        hosts = [hostname, short]
+        try:
+            hosts.append(socket.getfqdn(short))
+        except Exception:
+            pass
+        names = ["%s:%s/%s" % (host, port, rest) for host in hosts]
+    keys = []
+    for name in names:
+        head, _, attr = name.rpartition("/")
+        for key in (name, "%s/%s" % (head, attr.lower()) if head else name,
+                    name.lower()):
+            for full in (key, "tango://%s" % key):
+                if full not in keys:
+                    keys.append(full)
+    return keys
+
+
 class TangoSource(DataSource):
 
     """ Tango data source
@@ -153,6 +189,11 @@ class TangoSource(DataSource):
         self.client = None
         #: (:obj:`str`) client datasource for mixed CLIENT/TANGO mode with fqdn
         self.fullclient = None
+        #: (:obj:`list` <:obj:`str`>) client sources of the <client> tags,
+        #:  e.g. of the Sardana pool element which reads the same attribute
+        self.clientsources = []
+        #: (:obj:`list` <:obj:`str`>) JSON keys of the client sources
+        self.__clientkeys = []
 
     def __str__(self):
         """ self-description
@@ -227,6 +268,17 @@ class TangoSource(DataSource):
 
             raise DataSourceSetupError(
                 "Tango device name not defined: %s" % xml)
+        # a value of a scan with these JSON keys, e.g. of the Sardana pool
+        # element, is taken instead of reading the device
+        self.clientsources = [
+            cl.get("source").strip() for cl in root.findall("client")
+            if (cl.get("source") or "").strip()]
+        self.__clientkeys = []
+        for source in self.clientsources:
+            for key in clientKeys(source):
+                if key not in self.__clientkeys:
+                    self.__clientkeys.append(key)
+
         ehostname = hostname
         eport = port
         edevice = device
@@ -322,6 +374,14 @@ class TangoSource(DataSource):
         :        'shape': :obj:`list` <int>, 'encoding': :obj:`str`, \
         :        'decoders': :obj:`str`}
         """
+        if self.__clientkeys:
+            try:
+                res = self._getJSONData(
+                    self.__clientkeys, self.__globalJSON, self.__localJSON)
+            except Exception:
+                res = None
+            if res is not None:
+                return res
         if self.client:
             res = self.__tryclient(self.fullclient)
             if res is not None:
