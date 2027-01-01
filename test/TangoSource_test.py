@@ -448,6 +448,8 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         self.assertTrue(streams.warn.called)
 
     def test_error_without_scan_value(self):
+        # a device which is not defined: no proxy in setup
+        self.device_proxy.side_effect = RuntimeError("not defined")
         self.proxy_setup.return_value = None
         ds = self.source()
         with self.assertRaises(DataSourceSetupError) as cm:
@@ -487,12 +489,61 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         self.assertFalse(self.member.return_value.getData.called)
 
     def test_connection_error_without_scan_value(self):
+        self.device_proxy.side_effect = RuntimeError("not defined")
         self.proxy_setup.side_effect = RuntimeError("device not defined")
         ds = self.source()
         with self.assertRaises(DataSourceSetupError) as cm:
             self.value(ds, {})
         self.assertIn("no scan value", str(cm.exception))
         self.assertIn("device not defined", str(cm.exception))
+
+    def test_retry_error_without_scan_value(self):
+        # the read fails and the retry cannot connect: a clear error
+        self.member.return_value.getData.side_effect = RuntimeError("down")
+        for proxy in (True, False):
+            with self.subTest(proxy_of_setup=proxy):
+                self.device_proxy.side_effect = \
+                    None if proxy else RuntimeError("not defined")
+                # the first connect, if no proxy of setup, then the retry
+                self.proxy_setup.side_effect = \
+                    [RuntimeError("device not exported")] if proxy else \
+                    [MagicMock(), RuntimeError("device not exported")]
+                ds = self.source()
+                with self.assertRaises(DataSourceSetupError) as cm:
+                    self.value(ds, {})
+                self.assertIn("no scan value", str(cm.exception))
+                self.assertIn("device not exported", str(cm.exception))
+
+    def test_setup_proxy_kept(self):
+        # the proxy of the database host is used for the read
+        ds = self.source()
+        self.assertEqual(self.device_proxy.call_count, 1)
+        self.assertEqual(self.value(ds, {}), 7)
+        self.proxy_setup.assert_not_called()
+        self.assertEqual(self.device_proxy.call_count, 1)
+
+    def test_unusable_step_value_not_global(self):
+        # an unusable step value of the client source: the device, not the
+        # older global value; the warning once per key
+        streams = MagicMock()
+        ds = self.source(streams=streams)
+        for _ in range(3):
+            self.assertEqual(
+                self.value(ds, {self.POOL: {"a": 1}}, {self.POOL: 1.0}), 7)
+        self.assertEqual(streams.warn.call_count, 1)
+
+    def test_several_default_hosts(self):
+        # all hosts of TANGO_HOST
+        xml = self.XML.replace(
+            "hostname='haspp08mono' port='10000' ", "").replace(
+                "source='haspp08mono:10000/", "source='")
+        with patch.dict(os.environ,
+                        {"TANGO_HOST": "haspp08a:10000,haspp08mono:10000"}):
+            self.assertEqual(TangoSourceModule.defaultTangoHosts(),
+                             [("haspp08a", "10000"),
+                              ("haspp08mono", "10000")])
+            ds = self.source(xml)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
 
     def test_own_key_of_database_host(self):
         # the own key with the database host, without connecting the device
