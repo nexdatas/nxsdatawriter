@@ -618,6 +618,23 @@ class EField(FElementWithAttr):
                     if len(shape) == len(h5shape) and shape[-1] != 0:
                         j += 1
 
+    def __hasnan(self):
+        """ checks if NaN is a value of the field, i.e. of a scalar float
+        one, otherwise NaN is a failed read
+
+        :returns: if NaN is a value of the field
+        :rtype: :obj:`bool`
+        """
+        try:
+            dtype = str(self.h5Object.dtype)
+            scalar = not int(self.rank or 0) or all(
+                int(ln) == 1 for ln in self.lengths.values()) and \
+                bool(self.lengths)
+            return scalar and "float" in dtype
+        except Exception:
+            # e.g. an unknown length
+            return False
+
     def run(self):
         """ runner
 
@@ -626,6 +643,8 @@ class EField(FElementWithAttr):
         self.__grew = False
         try:
             if self.source:
+                if hasattr(self.source, "nanvalues"):
+                    self.source.nanvalues = self.__hasnan()
                 dt = self.source.getData()
                 dh = None
                 if dt and isinstance(dt, dict):

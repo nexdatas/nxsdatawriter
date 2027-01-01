@@ -228,8 +228,51 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         ds = self.source()
         self.assertEqual(self.value(ds, {self.POOL.rpartition("/")[0]: 4}), 4)
 
+    def test_nan_value(self):
+        # a scan value of a scalar float field: the device is not read
+        ds = self.source()
+        self.assertTrue(ds.nanvalues)
+        self.assertTrue(math.isnan(
+            self.value(ds, {self.POOL: float("nan")}, {self.POOL: 1.0})))
+        self.assertFalse(self.member.return_value.getData.called)
+
+    def test_nan_of_fields(self):
+        # NaN is a value only of scalar float fields
+        for dtype, rank, lengths, expected in (
+                ("float64", "0", {}, True), ("float32", "0", {}, True),
+                ("float64", "1", {"1": "1"}, True),
+                ("float64", "1", {"1": "1024"}, False),
+                ("float64", "1", {}, False),
+                ("float64", "1", {"1": None}, False),
+                ("int32", "0", {}, False), ("bool", "0", {}, False),
+                ("string", "0", {}, False)):
+            with self.subTest(dtype=dtype, rank=rank, lengths=lengths):
+                field = EField({"name": "f"}, None)
+                field.rank = rank
+                field.lengths = lengths
+                field.h5Object = MagicMock(dtype=dtype)
+                field.source = self.source()
+                field.source.setJSON({}, {"data": {self.POOL: float("nan")}})
+                self.member.return_value.getData.reset_mock()
+                field.run()
+                self.assertEqual(field.source.nanvalues, expected)
+                self.assertEqual(
+                    self.member.return_value.getData.called, not expected)
+
+    def test_source_without_port(self):
+        keys = clientKeys("haspp08mono/expchan/ctrl/35/value")
+        self.assertIn(
+            "tango://haspp08mono.desy.de:10000/expchan/ctrl/35/value", keys)
+        self.assertFalse(any(key.count("haspp08mono") > 1 for key in keys))
+
+    def test_group_warning(self):
+        streams = MagicMock()
+        self.source(self.XML.replace("__CLIENT__", "g1"), streams=streams)
+        self.assertIn("its group g1", streams.warn.call_args[0][0])
+
     def test_placeholders(self):
         ds = self.source()
+        ds.nanvalues = False
         # failed reads of the scan: the next key or the device
         self.assertEqual(self.value(ds, {self.POOL: float("nan")}), 7)
         self.assertTrue(self.member.return_value.getData.called)
@@ -314,6 +357,7 @@ class TangoSourceClientSourceTest(unittest.TestCase):
     def test_failed_step_not_global(self):
         # a failed read of the step: the device, not the older global value
         ds = self.source()
+        ds.nanvalues = False
         self.assertEqual(
             self.value(ds, {self.POOL: float("nan")}, {self.POOL: 1.0}), 7)
         self.assertTrue(self.member.return_value.getData.called)
@@ -326,48 +370,52 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         self.assertEqual(self.value(ds, {self.OWN: None}, {self.POOL: 3.0}),
                          3.0)
 
-    def test_placeholder_of_failed_device(self):
-        # the device not available as well: one short read, then NaN, and
-        # the next read after a minute
-        streams = MagicMock()
-        ds = self.source(streams=streams)
+    def test_failed_step_of_failed_device(self):
+        # the device not available as well: an error, and the next read
+        # after ten durations of a slow one
         member = self.member.return_value
-        member.getData.side_effect = RuntimeError("timeout")
-        nan = {self.POOL: float("nan")}
         now = time.time()
-        with patch("nxswriter.TangoSource.time.time") as tm:
-            for delay, read in ((0, True), (1, False), (59, False),
-                                (61, True), (62, False)):
-                with self.subTest(delay=delay):
-                    tm.return_value = now + delay
-                    self.assertTrue(math.isnan(self.value(ds, nan)))
-                    self.assertEqual(member.getData.called, read)
-            # no value to write: an error, but without waiting
-            with self.assertRaises(DataSourceSetupError):
-                self.value(ds, {self.POOL: None})
-            self.assertFalse(member.getData.called)
-            # NaN of the own key
-            self.assertTrue(math.isnan(
-                self.value(ds, {self.POOL: None, self.OWN: float("nan")})))
-            # a scan value is still taken
-            self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
-            # the device is available again
-            member.getData.side_effect = None
-            tm.return_value = now + 130
-            self.assertEqual(self.value(ds, nan), 7)
+        for duration, reads in (
+                # at once: read again in each step
+                (0.0, ((0, True), (1, True), (2, True))),
+                # timeouts: 30 s
+                (3.0, ((0, True), (10, False), (32, False), (34, True))),
+                # at most a minute
+                (20.0, ((0, True), (70, False), (81, True)))):
+            for value in (None, float("nan")):
+                ds = self.source()
+                ds.nanvalues = False
+                with patch("nxswriter.TangoSource.time.time") as tm:
+                    def read(proxy):
+                        tm.return_value += duration
+                        raise RuntimeError("timeout")
+                    member.getData.side_effect = read
+                    for delay, called in reads:
+                        with self.subTest(duration=duration, value=value,
+                                          delay=delay):
+                            tm.return_value = now + delay
+                            member.getData.reset_mock()
+                            with self.assertRaisesRegex(
+                                    DataSourceSetupError,
+                                    "failed scan value"):
+                                self.value(ds, {self.POOL: value})
+                            self.assertEqual(member.getData.called, called)
+                    # a scan value is still taken, and the device read
+                    # when it is available again
+                    self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+                    member.getData.side_effect = None
+                    tm.return_value = now + 500
+                    self.assertEqual(self.value(ds, {self.POOL: value}), 7)
         # never waited for the device
         self.proxy_setup.assert_not_called()
-        self.assertEqual(streams.warn.call_count, 2)
 
-    def test_placeholder_without_proxy(self):
+    def test_failed_step_without_proxy(self):
         # one ping of a device which is not connected
         self.device_proxy.side_effect = RuntimeError("no database")
         self.proxy_setup.return_value = None
         ds = self.source()
-        for _ in range(3):
-            self.assertTrue(math.isnan(
-                self.value(ds, {self.POOL: float("nan")})))
-        self.assertEqual(self.proxy_setup.call_count, 1)
+        self.assertRaises(DataSourceSetupError, self.value, ds,
+                          {self.POOL: None})
         self.assertEqual(self.proxy_setup.call_args[1]["maxcount"], 1)
 
     def test_full_host_of_other_domain(self):

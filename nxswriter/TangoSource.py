@@ -339,8 +339,8 @@ def splitClientSource(source):
 
     :param source: client source, e.g. tango://host:port/device/attribute
     :type source: :obj:`str`
-    :returns: tango host with the port, None for a source without host,
-              and the device with the attribute
+    :returns: tango host with the port, 10000 by default, None for a
+              source without host, and the device with the attribute
     :rtype: (:obj:`str`, :obj:`str`)
     """
     src = source.strip()
@@ -349,6 +349,9 @@ def splitClientSource(source):
     first, sep, rest = src.partition("/")
     if sep and ":" in first:
         return first, rest
+    if first and rest.count("/") == 3:
+        # host/domain/family/member/attribute
+        return "%s:10000" % first, rest
     return None, src
 
 
@@ -425,9 +428,13 @@ def clientKeys(source, host=None, port=None, hosts=None):
     return keys
 
 
-#: (:obj:`float`) time in seconds without direct reads of a device for
-#:    placeholders of the scan, after a failed one
+#: (:obj:`float`) maximal time in seconds without direct reads of a device
+#:    for failed scan values, after a failed one
 DEVICE_RETRY_TIME = 60.0
+
+#: (:obj:`float`) this time in durations of the failed read, i.e. a device
+#:    which fails at once is read again in the next step
+DEVICE_RETRY_FACTOR = 10.0
 
 #: (:obj:`list` <:obj:`str`>) attributes of the main values of Sardana pool
 #:    elements, whose values have also the device names as JSON keys
@@ -485,8 +492,11 @@ class TangoSource(DataSource):
         #: (:obj:`set` <:obj:`str`>) JSON keys with values which cannot be
         #:  used, reported once
         self.__warned = set()
-        #: (:obj:`tuple` <`any`>) value of a failed read in the step data
-        self.__placeholder = None
+        #: (:obj:`bool`) NaN is a scan value, e.g. of a pseudo counter, and
+        #:  not a failed read, as for fields without NaN or not scalar ones
+        self.nanvalues = True
+        #: (:obj:`bool`) a failed read in the step data
+        self.__failedstep = False
         #: (:obj:`float`) time of the next direct read after a failed one
         #:  for a placeholder
         self.__retrytime = 0
@@ -589,10 +599,10 @@ class TangoSource(DataSource):
         if self.__clientkeys and self.group:
             # the device is read only without a scan value, on its own
             if self._streams:
-                self._streams.debug(
+                self._streams.warn(
                     "TangoSource::setup() - "
-                    "the group %s of %s is not used with the client source"
-                    % (self.group, device))
+                    "%s/%s with a client source is not read together with "
+                    "its group %s" % (device, name, self.group))
             self.group = None
 
         ehostname = hostname
@@ -711,7 +721,8 @@ class TangoSource(DataSource):
     def __clientdata(self, names):
         """ data provider of the client sources: all names in the data of
         the step first, then in the global data; placeholders of failed
-        reads, i.e. None or NaN, and values which cannot be used are
+        reads, i.e. None or NaN if it is not a value of the field, see
+        :attr:`nanvalues`, and values which cannot be used are
         skipped; after a placeholder or a value which cannot be used of a
         client source in the step the global values of the client sources
         are not used, but the global values of the own keys of the
@@ -727,7 +738,7 @@ class TangoSource(DataSource):
         :        'decoders': :obj:`str`}
         """
         failed = False
-        self.__placeholder = None
+        self.__failedstep = False
         for js in (self.__localJSON, self.__globalJSON):
             data = js.get("data") if isinstance(js, dict) else None
             if not isinstance(data, dict):
@@ -743,12 +754,12 @@ class TangoSource(DataSource):
                     continue
                 value = data[name]
                 if value is None or (
+                        not self.nanvalues and
                         isinstance(value, float) and math.isnan(value)):
                     if js is self.__localJSON:
                         if name in self.__clientkeys:
                             failed = True
-                        if self.__placeholder in (None, (None,)):
-                            self.__placeholder = (value,)
+                        self.__failedstep = True
                     continue
                 error = None
                 try:
@@ -763,8 +774,7 @@ class TangoSource(DataSource):
                 # sources
                 if js is self.__localJSON and name in self.__clientkeys:
                     failed = True
-                    if self.__placeholder is None:
-                        self.__placeholder = (None,)
+                    self.__failedstep = True
                 if self._streams and name not in self.__warned:
                     # once per key, e.g. not at each step
                     self.__warned.add(name)
@@ -774,22 +784,21 @@ class TangoSource(DataSource):
                             name, ": %s" % error if error else ""))
         return None
 
-    def __readfallback(self, value):
-        """ data of a step with a placeholder of a failed read: the device,
+    def __readfallback(self):
+        """ data of a step with a failed read of the scan value: the device,
         which is probably not available, is read once without waiting for
-        it, and after a failure again only after :data:`DEVICE_RETRY_TIME`
+        it; after a slow failure, e.g. a timeout, the next steps do not read
+        it for :data:`DEVICE_RETRY_FACTOR` times its duration
 
-        :param value: placeholder, i.e. None or NaN
-        :type value: `any`
-        :returns: dictionary with collected data of the device, or of NaN
-                  if the device cannot be read
+        :returns: dictionary with collected data of the device
         :rtype: {'rank': :obj:`str`, 'value': any, 'tangoDType': :obj:`str`, \
         :        'shape': :obj:`list` <int>, 'encoding': :obj:`str`, \
         :        'decoders': :obj:`str`}
         """
         message = "%s/%s cannot be read for a failed scan value of %s" % (
             self.device, self.member.name, ", ".join(self.clientsources))
-        if PYTANGO_AVAILABLE and time.time() >= self.__retrytime:
+        start = time.time()
+        if PYTANGO_AVAILABLE and start >= self.__retrytime:
             try:
                 if not self.__proxy:
                     self.__proxy = ProxyTools.proxySetup(
@@ -799,15 +808,12 @@ class TangoSource(DataSource):
                 self.member.getData(self.__proxy)
                 return self.member.getValue(self.__decoders)
             except Exception as e:
-                # from now, as the read can last until the tango timeout
-                self.__retrytime = time.time() + DEVICE_RETRY_TIME
-                if self._streams:
-                    self._streams.warn(
-                        "TangoSource::getData() - %s: %s" % (message, str(e)))
-        if value is None:
-            # no value to write
-            raise DataSourceSetupError(message)
-        return self._getJSONData(["value"], None, {"data": {"value": value}})
+                now = time.time()
+                self.__retrytime = now + min(
+                    DEVICE_RETRY_FACTOR * (now - start), DEVICE_RETRY_TIME)
+                message = "%s: %s" % (message, str(e))
+        # also for canfail fields, which are marked as failed
+        raise DataSourceSetupError(message)
 
     def __connect(self):
         """ connects the device, with a clear error, e.g. of a datasource
@@ -857,8 +863,8 @@ class TangoSource(DataSource):
             res = self.__clientdata(names)
             if res is not None:
                 return res
-            if self.__placeholder is not None:
-                return self.__readfallback(self.__placeholder[0])
+            if self.__failedstep:
+                return self.__readfallback()
         elif self.client:
             res = self.__tryclient(self.fullclient)
             if res is not None:
