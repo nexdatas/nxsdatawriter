@@ -127,6 +127,41 @@ FQDN_SHORT_CACHE_TIME = 60.0
 #: (:obj:`int`) maximal number of cached full host names
 FQDN_CACHE_SIZE = 256
 
+#: (:class:`threading.Lock`) lock of the cached host names
+_FQDN_LOCK = threading.Lock()
+
+
+def splitHostPort(hostport):
+    """ splits a tango host into the host and the port, also of an IPv6
+    address in brackets, e.g. ``[fd00::1]:10000``
+
+    :param hostport: tango host with the port
+    :type hostport: :obj:`str`
+    :returns: host without brackets and port
+    :rtype: (:obj:`str`, :obj:`str`)
+    """
+    hostport = (hostport or "").strip()
+    if hostport.startswith("["):
+        host, _, rest = hostport[1:].partition("]")
+        return host, rest[1:] if rest.startswith(":") else ""
+    host, _, port = hostport.partition(":")
+    return host, port
+
+
+def joinHostPort(host, port):
+    """ joins a host and a port, an IPv6 address in brackets
+
+    :param host: host name or address
+    :type host: :obj:`str`
+    :param port: port
+    :type port: :obj:`str`
+    :returns: tango host with the port
+    :rtype: :obj:`str`
+    """
+    if host and ":" in host:
+        host = "[%s]" % host
+    return "%s:%s" % (host, port)
+
 
 def isIP(host):
     """ checks if a host is an IP address
@@ -170,23 +205,35 @@ def _getfqdn(host):
     if not host or isIP(host):
         return host
     now = time.time()
-    cached = _FQDNS.get(host)
-    if cached is not None:
-        fqdn, then = cached
-        ttl = FQDN_CACHE_TIME if fqdn != host else FQDN_SHORT_CACHE_TIME
-        if now - then < ttl:
-            return fqdn
+
+    def valid(item):
+        fqdn, then = item[1]
+        ttl = FQDN_CACHE_TIME if fqdn != item[0] else FQDN_SHORT_CACHE_TIME
+        return now - then < ttl
+
+    with _FQDN_LOCK:
+        cached = _FQDNS.get(host)
+        if cached is not None and valid((host, cached)):
+            return cached[0]
     fqdn = socket.getfqdn(host) or host
-    if len(_FQDNS) >= FQDN_CACHE_SIZE:
-        _FQDNS.clear()
-    _FQDNS[host] = (fqdn, now)
+    with _FQDN_LOCK:
+        if host not in _FQDNS and len(_FQDNS) >= FQDN_CACHE_SIZE:
+            # the expired names, or the oldest one
+            for key in [item[0] for item in _FQDNS.items()
+                        if not valid(item)]:
+                _FQDNS.pop(key, None)
+            if len(_FQDNS) >= FQDN_CACHE_SIZE:
+                oldest = min(_FQDNS.items(), key=lambda item: item[1][1])
+                _FQDNS.pop(oldest[0], None)
+        _FQDNS[host] = (fqdn, now)
     return fqdn
 
 
 def _clearfqdns():
     """ clears the cached full host names
     """
-    _FQDNS.clear()
+    with _FQDN_LOCK:
+        _FQDNS.clear()
 
 
 _getfqdn.cache_clear = _clearfqdns
@@ -201,25 +248,34 @@ def defaultTangoHost():
     """
     tangohost = os.environ.get("TANGO_HOST", "")
     if not tangohost and PYTANGO_AVAILABLE:
-        # e.g. of /etc/tangorc, looked up once
-        if _DBHOST.get("host") is None:
+        # e.g. of /etc/tangorc, looked up once, after a failure again
+        # after DBHOST_RETRY_TIME
+        now = time.time()
+        if _DBHOST.get("host") is None or (
+                not _DBHOST["host"] and
+                now - _DBHOST.get("time", 0) >= DBHOST_RETRY_TIME):
             try:
                 db = tango.Database()
                 _DBHOST["host"] = "%s:%s" % (
                     db.get_db_host(), db.get_db_port())
             except Exception:
                 _DBHOST["host"] = ""
+            _DBHOST["time"] = now
         tangohost = _DBHOST["host"]
     first = tangohost.split(",")[0].strip()
-    host, _, port = first.partition(":")
+    host, port = splitHostPort(first)
     if not host.strip():
         return None, None
     return host.strip(), port.strip() or "10000"
 
 
-#: (:obj:`dict` <:obj:`str`, :obj:`str`>) tango host of the database
-#:    without TANGO_HOST
+#: (:obj:`dict` <:obj:`str`, `any`>) tango host of the database without
+#:    TANGO_HOST with its lookup time
 _DBHOST = {}
+
+#: (:obj:`float`) time in seconds after which a failed lookup of the tango
+#:    database host is tried again
+DBHOST_RETRY_TIME = 60.0
 
 
 def deviceTangoHost(device, hostname=None, port=None):
@@ -242,13 +298,13 @@ def deviceTangoHost(device, hostname=None, port=None):
         name = name[8:]
     first, sep, rest = name.partition("/")
     if sep and ":" in first and rest.count("/") >= 2:
-        host, _, dport = first.partition(":")
+        host, dport = splitHostPort(first)
         if host:
             return host, dport or "10000"
     return defaultTangoHost()
 
 
-def clientKeys(source, host=None, port=None):
+def clientKeys(source, host=None, port=None, hosts=None):
     """ JSON keys of a client source, e.g. of a Sardana pool element:
     with and without 'tango://', with the given, the short and the full
     host name, with the attribute name as it is and in lower case, and
@@ -263,6 +319,9 @@ def clientKeys(source, host=None, port=None):
     :type host: :obj:`str`
     :param port: tango port of a source without host
     :type port: :obj:`str`
+    :param hosts: further tango hosts ``[(host, port)]`` of a source
+        without host, e.g. the default tango host
+    :type hosts: :obj:`list` < (:obj:`str`, :obj:`str`) >
     :returns: JSON keys
     :rtype: :obj:`list` <:obj:`str`>
     """
@@ -270,25 +329,31 @@ def clientKeys(source, host=None, port=None):
     if src.lower().startswith("tango://"):
         src = src[8:]
     first, sep, rest = src.partition("/")
-    names = [src]
-    if not (sep and ":" in first) and host:
-        # Sardana keys have the tango host
-        first, sep, rest = "%s:%s" % (host, port or "10000"), "/", src
     if sep and ":" in first:
-        hostname, _, hport = first.partition(":")
-        hosts = [hostname]
+        tangohosts = [splitHostPort(first)]
+    else:
+        # Sardana keys have the tango host
+        tangohosts = [(hst, prt or "10000")
+                      for hst, prt in [(host, port)] + list(hosts or [])
+                      if hst]
+        rest = src
+    names = []
+    for hostname, hport in tangohosts:
+        hsts = [hostname]
         if not isIP(hostname):
             # the short and the full host name
             short = shortHost(hostname)
-            hosts.append(short)
+            hsts.append(short)
             try:
-                hosts.append(_getfqdn(short))
+                hsts.append(_getfqdn(short))
             except Exception:
                 pass
-        hosts = [hst for i, hst in enumerate(hosts)
-                 if hst and hst not in hosts[:i]]
-        names = ["%s:%s/%s" % (hst, hport, rest) for hst in hosts] + \
-            ([src] if src != "%s/%s" % (first, rest) else [])
+        for hst in hsts:
+            name = "%s/%s" % (joinHostPort(hst, hport), rest)
+            if hst and name not in names:
+                names.append(name)
+    if src not in names:
+        names.append(src)
     keys = []
 
     def add(key):
@@ -445,14 +510,17 @@ class TangoSource(DataSource):
             cl.get("source").strip() for cl in root.findall("client")
             if (cl.get("source") or "").strip()]
         self.__clientkeys = []
-        # the tango host of the device which is read: of the hostname and
-        # the port, of the device name, otherwise the default tango host
+        # sources without host: the tango host of the device which is
+        # read, i.e. of the hostname and the port, of the device name or
+        # the default one, and the default tango host, e.g. of the pool
+        khost, kport, khosts = None, None, []
         if self.clientsources:
             khost, kport = deviceTangoHost(device, hostname, port)
-        else:
-            khost, kport = None, None
+            dhost, dport = defaultTangoHost()
+            if dhost and (dhost, dport) != (khost, kport):
+                khosts = [(dhost, dport)]
         for source in self.clientsources:
-            for key in clientKeys(source, khost, kport):
+            for key in clientKeys(source, khost, kport, khosts):
                 if key not in self.__clientkeys:
                     self.__clientkeys.append(key)
         if self.__clientkeys and self.group:
@@ -498,7 +566,8 @@ class TangoSource(DataSource):
         if port and device and client:
             try:
                 proxy = self.__proxy
-                if proxy is None and PYTANGO_AVAILABLE:
+                if proxy is None and PYTANGO_AVAILABLE and \
+                        self.__clientkeys:
                     # with a client source the device is not connected:
                     # the database host of the device as before, without
                     # waiting for the device
@@ -577,9 +646,10 @@ class TangoSource(DataSource):
         """ data provider of the client sources: all names in the data of
         the step first, then in the global data; placeholders of failed
         reads, i.e. None or NaN, and values which cannot be used are
-        skipped, and after a placeholder of the step the global data is
-        not used; strings, e.g. value references, are passed on as for
-        CLIENT datasources
+        skipped; after a placeholder of a client source in the step the
+        global values of the client sources are not used, the own keys
+        of the datasource as before; strings, e.g. value references, are
+        passed on as for CLIENT datasources
 
         :param names: data key names
         :type names: :obj:`list` <:obj:`str`>
@@ -590,33 +660,38 @@ class TangoSource(DataSource):
         """
         failed = False
         for js in (self.__localJSON, self.__globalJSON):
-            if failed:
-                # a failed read of the step: the device is read, not an
-                # older value of the global data
-                break
             data = js.get("data") if isinstance(js, dict) else None
             if not isinstance(data, dict):
                 continue
             for name in names:
                 if name not in data:
                     continue
+                if failed and js is self.__globalJSON and \
+                        name in self.__clientkeys:
+                    # a failed read of the client source in the step: the
+                    # device is read, not an older value of the global data
+                    continue
                 value = data[name]
                 if value is None or (
                         isinstance(value, float) and math.isnan(value)):
-                    failed = True
+                    if js is self.__localJSON and name in self.__clientkeys:
+                        failed = True
                     continue
+                error = None
                 try:
                     res = self._getJSONData([name], None, {"data": {
                         name: value}})
                 except Exception as e:
-                    # the next key
                     res = None
-                    if self._streams:
-                        self._streams.warn(
-                            "TangoSource::getData() - "
-                            "The value of %s cannot be used: %s" % (name, e))
+                    error = e
                 if res is not None:
                     return res
+                # the next key
+                if self._streams:
+                    self._streams.warn(
+                        "TangoSource::getData() - "
+                        "The value of %s cannot be used%s" % (
+                            name, ": %s" % error if error else ""))
         return None
 
     def getData(self):

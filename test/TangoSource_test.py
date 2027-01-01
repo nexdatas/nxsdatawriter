@@ -47,7 +47,7 @@ except Exception:
 
 from nxswriter.TangoSource import DataSource
 from nxswriter.TangoSource import TangoSource, clientKeys, \
-    _getfqdn, defaultTangoHost, shortHost
+    _getfqdn, defaultTangoHost, shortHost, splitHostPort, deviceTangoHost
 import nxswriter.TangoSource as TangoSourceModule
 from nxswriter.TangoSource import TgMember
 from nxswriter.TangoSource import TgGroup
@@ -316,8 +316,102 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         self.assertEqual(
             self.value(ds, {self.POOL: float("nan")}, {self.POOL: 1.0}), 7)
         self.assertTrue(self.member.return_value.getData.called)
+        # the own keys of the datasource as before: the global value
         self.assertEqual(self.value(ds, {self.POOL: None}, {self.OWN: 1.0}),
-                         7)
+                         1.0)
+        self.assertEqual(self.value(ds, {self.OWN: None}, {self.OWN: 2.0}),
+                         2.0)
+        # a failed own key does not hide the global client source value
+        self.assertEqual(self.value(ds, {self.OWN: None}, {self.POOL: 3.0}),
+                         3.0)
+
+    def test_no_extra_proxy_without_client(self):
+        # a __CLIENT__ datasource without a client tag and a failed proxy:
+        # the hostname as before, no further connection
+        self.proxy_setup.return_value = None
+        ds = self.source(self.XML.replace(
+            "<client source='haspp08mono:10000/expchan/"
+            "tangoattributectctrl/35/Value'/>", "").replace(
+                "hostname='haspp08mono'", "hostname='haso111'"))
+        self.device_proxy.assert_not_called()
+        self.assertEqual(ds.client, "haso111:10000/p08/eurotherm2604/01/"
+                         "temperature")
+
+    def test_failed_database_lookup_retried(self):
+        env = dict(os.environ)
+        env.pop("TANGO_HOST", None)
+        TangoSourceModule._DBHOST.clear()
+        self.addCleanup(TangoSourceModule._DBHOST.clear)
+        now = time.time()
+        with patch.dict(os.environ, env, clear=True), \
+                patch("nxswriter.TangoSource.PYTANGO_AVAILABLE", True), \
+                patch("nxswriter.TangoSource.time.time") as tm, \
+                patch("nxswriter.TangoSource.tango.Database",
+                      create=True) as db:
+            db.side_effect = [RuntimeError("no database"), MagicMock(
+                get_db_host=MagicMock(return_value="haspp08db"),
+                get_db_port=MagicMock(return_value="10000"))]
+            tm.return_value = now
+            self.assertEqual(defaultTangoHost(), (None, None))
+            tm.return_value = now + 30
+            self.assertEqual(defaultTangoHost(), (None, None))
+            tm.return_value = now + 61
+            self.assertEqual(defaultTangoHost(), ("haspp08db", "10000"))
+            tm.return_value = now + 5000
+            self.assertEqual(defaultTangoHost(), ("haspp08db", "10000"))
+        self.assertEqual(db.call_count, 2)
+
+    def test_source_without_host_of_default_host(self):
+        # a device of another tango host: the keys also of the default one
+        xml = self.XML.replace("hostname='haspp08mono'",
+                               "hostname='otherhost'").replace(
+            "source='haspp08mono:10000/", "source='")
+        with patch.dict(os.environ, {"TANGO_HOST": "haspp08mono:10000"}):
+            ds = self.source(xml)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+        other = self.POOL.replace("haspp08mono.desy.de", "otherhost")
+        self.assertEqual(self.value(ds, {other: 6}), 6)
+
+    def test_unusable_value_warning(self):
+        # values which _getJSONData does not convert are also reported
+        streams = MagicMock()
+        ds = self.source(streams=streams)
+        self.assertEqual(self.value(ds, {self.POOL: [[[[1]]]]}), 7)
+        self.assertTrue(streams.warn.called)
+        self.assertIn(self.POOL, streams.warn.call_args[0][0])
+
+    def test_ipv6_hosts(self):
+        self.socket.getfqdn.reset_mock()
+        keys = clientKeys("tango://[fd00::1]:10000/expchan/ctrl/35/value")
+        self.assertIn("[fd00::1]:10000/expchan/ctrl/35/value", keys)
+        self.assertIn("tango://[fd00::1]:10000/expchan/ctrl/35", keys)
+        self.assertFalse(any("[fd00:" in key and "[fd00::1]" not in key
+                             for key in keys))
+        self.socket.getfqdn.assert_not_called()
+        self.assertEqual(splitHostPort("[fd00::1]:10000"),
+                         ("fd00::1", "10000"))
+        self.assertEqual(splitHostPort("haspp08:10000"), ("haspp08", "10000"))
+        self.assertEqual(
+            deviceTangoHost("tango://[fd00::1]:10001/p08/a/b"),
+            ("fd00::1", "10001"))
+        # a source without host and an IPv6 default host
+        keys = clientKeys("expchan/ctrl/35/value", "fd00::2", "10000")
+        self.assertIn("[fd00::2]:10000/expchan/ctrl/35/value", keys)
+
+    def test_fqdn_cache_eviction(self):
+        _getfqdn.cache_clear()
+        now = time.time()
+        with patch.object(TangoSourceModule, "FQDN_CACHE_SIZE", 2), \
+                patch("nxswriter.TangoSource.time.time") as tm:
+            for i, host in enumerate(("ha", "hb", "hc")):
+                tm.return_value = now + i
+                _getfqdn(host)
+            # only the oldest name evicted
+            self.assertEqual(sorted(TangoSourceModule._FQDNS), ["hb", "hc"])
+            self.socket.getfqdn.reset_mock()
+            tm.return_value = now + 3
+            _getfqdn("hb")
+            self.socket.getfqdn.assert_not_called()
 
     def test_source_and_device_without_host(self):
         # neither the source nor the device has a host: the default host
