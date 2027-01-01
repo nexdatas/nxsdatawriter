@@ -47,7 +47,8 @@ except Exception:
 
 from nxswriter.TangoSource import DataSource
 from nxswriter.TangoSource import TangoSource, clientKeys, \
-    _getfqdn
+    _getfqdn, defaultTangoHost, shortHost
+import nxswriter.TangoSource as TangoSourceModule
 from nxswriter.TangoSource import TgMember
 from nxswriter.TangoSource import TgGroup
 from nxswriter.TangoSource import TgDevice
@@ -138,9 +139,13 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         patchers = [
             patch("nxswriter.TangoSource.socket"),
             patch("nxswriter.TangoSource.ProxyTools.proxySetup"),
-            patch("nxswriter.TangoSource.TgMember")]
-        self.socket, self.proxy_setup, self.member = [
+            patch("nxswriter.TangoSource.TgMember"),
+            patch("nxswriter.TangoSource.tango.DeviceProxy", create=True)]
+        self.socket, self.proxy_setup, self.member, self.device_proxy = [
             pt.start() for pt in patchers]
+        # the database host of the device, without connecting the device
+        self.device_proxy.return_value.get_db_host.return_value = \
+            "haspp08mono"
         for pt in patchers:
             self.addCleanup(pt.stop)
         self.addCleanup(_getfqdn.cache_clear)
@@ -355,14 +360,92 @@ class TangoSourceClientSourceTest(unittest.TestCase):
             self.value(ds, {})
         self.assertIn("no scan value", str(cm.exception))
 
-    def test_failed_fqdn_not_cached(self):
+    def test_failed_fqdn_short_cached(self):
         _getfqdn.cache_clear()
         names = iter(["haspp08x", "haspp08x.desy.de"])
         self.socket.getfqdn.side_effect = lambda host: next(names)
-        # a failed lookup is tried again, a found name is cached
-        self.assertEqual(_getfqdn("haspp08x"), "haspp08x")
-        self.assertEqual(_getfqdn("haspp08x"), "haspp08x.desy.de")
-        self.assertEqual(_getfqdn("haspp08x"), "haspp08x.desy.de")
+        now = time.time()
+        with patch("nxswriter.TangoSource.time.time") as tm:
+            # the name itself, e.g. a failed lookup, for a short time
+            tm.return_value = now
+            self.assertEqual(_getfqdn("haspp08x"), "haspp08x")
+            tm.return_value = now + 30
+            self.assertEqual(_getfqdn("haspp08x"), "haspp08x")
+            tm.return_value = now + 61
+            self.assertEqual(_getfqdn("haspp08x"), "haspp08x.desy.de")
+            # a found name for an hour
+            tm.return_value = now + 3000
+            self.assertEqual(_getfqdn("haspp08x"), "haspp08x.desy.de")
+        self.assertEqual(self.socket.getfqdn.call_count, 2)
+
+    def test_device_name_with_host(self):
+        # the tango host of the device name for a source without host
+        xml = self.XML.replace(
+            "name='p08/eurotherm2604/01' member='attribute' "
+            "hostname='haspp08mono' port='10000'",
+            "name='haspp08mono:10000/p08/eurotherm2604/01' "
+            "member='attribute'").replace(
+                "source='haspp08mono:10000/", "source='").replace(
+                    " group='__CLIENT__'", "")
+        with patch.dict(os.environ, {"TANGO_HOST": "haspp08other:10000"}):
+            ds = self.source(xml)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+        self.assertFalse(self.member.return_value.getData.called)
+
+    def test_connection_error_without_scan_value(self):
+        self.proxy_setup.side_effect = RuntimeError("device not defined")
+        ds = self.source()
+        with self.assertRaises(DataSourceSetupError) as cm:
+            self.value(ds, {})
+        self.assertIn("no scan value", str(cm.exception))
+        self.assertIn("device not defined", str(cm.exception))
+
+    def test_own_key_of_database_host(self):
+        # the own key with the database host, without connecting the device
+        self.device_proxy.return_value.get_db_host.return_value = \
+            "haspp08db.desy.de"
+        ds = self.source(self.XML.replace("hostname='haspp08mono'",
+                                          "hostname='alias'"))
+        self.assertEqual(ds.client, "haspp08db:10000/p08/eurotherm2604/01/"
+                         "temperature")
+        self.proxy_setup.assert_not_called()
+        self.assertEqual(
+            self.value(ds, {"haspp08db:10000/p08/eurotherm2604/01/"
+                            "temperature": 11}), 11)
+
+    def test_ip_hosts(self):
+        self.socket.getfqdn.reset_mock()
+        keys = clientKeys("192.168.1.5:10000/expchan/ctrl/1/value")
+        self.assertIn("192.168.1.5:10000/expchan/ctrl/1/value", keys)
+        self.assertFalse(any(key.startswith(("192:", "tango://192:"))
+                             for key in keys))
+        self.socket.getfqdn.assert_not_called()
+        self.assertEqual(shortHost("192.168.1.5"), "192.168.1.5")
+        self.assertEqual(shortHost("haspp08.desy.de"), "haspp08")
+
+    def test_default_tango_host(self):
+        for value, expected in (
+                ("haspp08mono:10000", ("haspp08mono", "10000")),
+                ("haspp08mono", ("haspp08mono", "10000")),
+                ("h1:10001,h2:10000", ("h1", "10001")),
+                (":10000", (None, None))):
+            with self.subTest(value=value):
+                with patch.dict(os.environ, {"TANGO_HOST": value}):
+                    self.assertEqual(defaultTangoHost(), expected)
+        # the tango database looked up once
+        env = dict(os.environ)
+        env.pop("TANGO_HOST", None)
+        TangoSourceModule._DBHOST.clear()
+        self.addCleanup(TangoSourceModule._DBHOST.clear)
+        with patch.dict(os.environ, env, clear=True), \
+                patch("nxswriter.TangoSource.PYTANGO_AVAILABLE", True), \
+                patch("nxswriter.TangoSource.tango.Database",
+                      create=True) as db:
+            db.return_value.get_db_host.return_value = "haspp08db"
+            db.return_value.get_db_port.return_value = "10000"
+            self.assertEqual(defaultTangoHost(), ("haspp08db", "10000"))
+            self.assertEqual(defaultTangoHost(), ("haspp08db", "10000"))
+        self.assertEqual(db.call_count, 1)
 
 
 class TangoSourceTest(unittest.TestCase):

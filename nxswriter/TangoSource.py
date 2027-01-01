@@ -25,6 +25,7 @@ import threading
 import socket
 import math
 import os
+import ipaddress
 import xml.etree.ElementTree as et
 from lxml.etree import XMLParser
 
@@ -119,28 +120,66 @@ _FQDNS = {}
 #: (:obj:`float`) time in seconds of a cached full host name
 FQDN_CACHE_TIME = 3600.0
 
+#: (:obj:`float`) time in seconds of a cached lookup which gave the host
+#:    name itself, e.g. a host without a domain or a failed lookup
+FQDN_SHORT_CACHE_TIME = 60.0
+
 #: (:obj:`int`) maximal number of cached full host names
 FQDN_CACHE_SIZE = 256
 
 
+def isIP(host):
+    """ checks if a host is an IP address
+
+    :param host: host name
+    :type host: :obj:`str`
+    :returns: if an IP address
+    :rtype: :obj:`bool`
+    """
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def shortHost(host):
+    """ short host name, or an IP address as it is
+
+    :param host: host name
+    :type host: :obj:`str`
+    :returns: short host name
+    :rtype: :obj:`str`
+    """
+    if not host or isIP(host):
+        return host
+    return host.split(".")[0]
+
+
 def _getfqdn(host):
-    """ full host name, cached for :data:`FQDN_CACHE_TIME`; a failed lookup,
-    i.e. the host name itself, is not cached
+    """ full host name, cached for :data:`FQDN_CACHE_TIME`; a lookup which
+    gives the host name itself, i.e. of a host without a domain or a
+    failed one, only for :data:`FQDN_SHORT_CACHE_TIME`; IP addresses as
+    they are
 
     :param host: host name
     :type host: :obj:`str`
     :returns: full host name
     :rtype: :obj:`str`
     """
+    if not host or isIP(host):
+        return host
     now = time.time()
     cached = _FQDNS.get(host)
-    if cached is not None and now - cached[1] < FQDN_CACHE_TIME:
-        return cached[0]
-    fqdn = socket.getfqdn(host)
-    if fqdn and fqdn != host:
-        if len(_FQDNS) >= FQDN_CACHE_SIZE:
-            _FQDNS.clear()
-        _FQDNS[host] = (fqdn, now)
+    if cached is not None:
+        fqdn, then = cached
+        ttl = FQDN_CACHE_TIME if fqdn != host else FQDN_SHORT_CACHE_TIME
+        if now - then < ttl:
+            return fqdn
+    fqdn = socket.getfqdn(host) or host
+    if len(_FQDNS) >= FQDN_CACHE_SIZE:
+        _FQDNS.clear()
+    _FQDNS[host] = (fqdn, now)
     return fqdn
 
 
@@ -162,16 +201,51 @@ def defaultTangoHost():
     """
     tangohost = os.environ.get("TANGO_HOST", "")
     if not tangohost and PYTANGO_AVAILABLE:
-        try:
-            db = tango.Database()
-            tangohost = "%s:%s" % (db.get_db_host(), db.get_db_port())
-        except Exception:
-            tangohost = ""
+        # e.g. of /etc/tangorc, looked up once
+        if _DBHOST.get("host") is None:
+            try:
+                db = tango.Database()
+                _DBHOST["host"] = "%s:%s" % (
+                    db.get_db_host(), db.get_db_port())
+            except Exception:
+                _DBHOST["host"] = ""
+        tangohost = _DBHOST["host"]
     first = tangohost.split(",")[0].strip()
-    if not first:
-        return None, None
     host, _, port = first.partition(":")
-    return host or None, port or "10000"
+    if not host.strip():
+        return None, None
+    return host.strip(), port.strip() or "10000"
+
+
+#: (:obj:`dict` <:obj:`str`, :obj:`str`>) tango host of the database
+#:    without TANGO_HOST
+_DBHOST = {}
+
+
+def deviceTangoHost(device, hostname=None, port=None):
+    """ provides the tango host of a device which is read: of the hostname
+    and the port, of the device name, or the default tango host
+
+    :param device: device name, e.g. ``host:port/domain/family/member``
+    :type device: :obj:`str`
+    :param hostname: host name of the datasource
+    :type hostname: :obj:`str`
+    :param port: port of the datasource
+    :type port: :obj:`str`
+    :returns: host and port or None, None
+    :rtype: (:obj:`str`, :obj:`str`)
+    """
+    if hostname and port:
+        return hostname, port
+    name = (device or "").strip()
+    if name.lower().startswith("tango://"):
+        name = name[8:]
+    first, sep, rest = name.partition("/")
+    if sep and ":" in first and rest.count("/") >= 2:
+        host, _, dport = first.partition(":")
+        if host:
+            return host, dport or "10000"
+    return defaultTangoHost()
 
 
 def clientKeys(source, host=None, port=None):
@@ -202,12 +276,17 @@ def clientKeys(source, host=None, port=None):
         first, sep, rest = "%s:%s" % (host, port or "10000"), "/", src
     if sep and ":" in first:
         hostname, _, hport = first.partition(":")
-        short = hostname.split(".")[0]
-        hosts = [hostname, short]
-        try:
-            hosts.append(_getfqdn(short))
-        except Exception:
-            pass
+        hosts = [hostname]
+        if not isIP(hostname):
+            # the short and the full host name
+            short = shortHost(hostname)
+            hosts.append(short)
+            try:
+                hosts.append(_getfqdn(short))
+            except Exception:
+                pass
+        hosts = [hst for i, hst in enumerate(hosts)
+                 if hst and hst not in hosts[:i]]
         names = ["%s:%s/%s" % (hst, hport, rest) for hst in hosts] + \
             ([src] if src != "%s/%s" % (first, rest) else [])
     keys = []
@@ -366,12 +445,10 @@ class TangoSource(DataSource):
             cl.get("source").strip() for cl in root.findall("client")
             if (cl.get("source") or "").strip()]
         self.__clientkeys = []
-        # the tango host of the device which is read: of the device name
-        # with the host and the port, otherwise the default tango host
-        if hostname and port:
-            khost, kport = hostname, port
-        elif self.clientsources:
-            khost, kport = defaultTangoHost()
+        # the tango host of the device which is read: of the hostname and
+        # the port, of the device name, otherwise the default tango host
+        if self.clientsources:
+            khost, kport = deviceTangoHost(device, hostname, port)
         else:
             khost, kport = None, None
         for source in self.clientsources:
@@ -420,23 +497,25 @@ class TangoSource(DataSource):
         host = None
         if port and device and client:
             try:
-                if self.__proxy is None:
-                    # with a client source the device is not connected
-                    raise ValueError("no proxy")
-                host = self.__proxy.get_db_host().split(".")[0]
+                proxy = self.__proxy
+                if proxy is None and PYTANGO_AVAILABLE:
+                    # with a client source the device is not connected:
+                    # the database host of the device as before, without
+                    # waiting for the device
+                    proxy = tango.DeviceProxy(self.device)
+                host = shortHost(proxy.get_db_host())
             except Exception:
                 if ehostname:
-                    host = ehostname.split(".")[0]
+                    host = shortHost(ehostname)
                 else:
-                    host = (defaultTangoHost()[0] or "").split(".")[0] \
-                        or None
+                    host = shortHost(defaultTangoHost()[0] or "") or None
         if host and eport and device and client:
             self.client = "%s:%s/%s/%s" % (
                 host, eport,
                 edevice, name.lower()
             )
             self.fullclient = "%s:%s/%s/%s" % (
-                socket.getfqdn(host), eport,
+                _getfqdn(host), eport,
                 edevice, name.lower()
             )
 
@@ -581,10 +660,21 @@ class TangoSource(DataSource):
 
         if self.device and self.member.memberType and self.member.name:
             if not self.__proxy:
-                self.__proxy = ProxyTools.proxySetup(
-                    self.device, streams=self._streams)
+                error = None
+                try:
+                    self.__proxy = ProxyTools.proxySetup(
+                        self.device, streams=self._streams)
+                except Exception as e:
+                    # e.g. a device which is not defined
+                    if not self.__clientkeys:
+                        raise
+                    self.__proxy = None
+                    error = e
                 if not self.__proxy:
                     message = "Setting up lasts to long: %s" % self.device
+                    if error is not None:
+                        message = "Cannot connect to %s: %s" % (
+                            self.device, error)
                     if self.__clientkeys:
                         # connected only without a scan value
                         message += " (no scan value of %s)" % ", ".join(
