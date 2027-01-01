@@ -148,6 +148,18 @@ def splitHostPort(hostport):
     return host, port
 
 
+def plainHost(host):
+    """ host name, or an IPv6 address without brackets
+
+    :param host: host name or address, e.g. ``[fd00::1]``
+    :type host: :obj:`str`
+    :returns: host without brackets
+    :rtype: :obj:`str`
+    """
+    return host.strip()[1:-1] if host and host.strip().startswith("[") \
+        and host.strip().endswith("]") else host
+
+
 def joinHostPort(host, port):
     """ joins a host and a port, an IPv6 address in brackets
 
@@ -310,7 +322,7 @@ def deviceTangoHost(device, hostname=None, port=None):
     :rtype: (:obj:`str`, :obj:`str`)
     """
     if hostname and port:
-        return hostname, port
+        return plainHost(hostname), port
     name = (device or "").strip()
     if name.lower().startswith("tango://"):
         name = name[8:]
@@ -320,6 +332,24 @@ def deviceTangoHost(device, hostname=None, port=None):
         if host:
             return host, dport or "10000"
     return defaultTangoHost()
+
+
+def splitClientSource(source):
+    """ splits a client source into its tango host and the rest
+
+    :param source: client source, e.g. tango://host:port/device/attribute
+    :type source: :obj:`str`
+    :returns: tango host with the port, None for a source without host,
+              and the device with the attribute
+    :rtype: (:obj:`str`, :obj:`str`)
+    """
+    src = source.strip()
+    if src.lower().startswith("tango://"):
+        src = src[8:]
+    first, sep, rest = src.partition("/")
+    if sep and ":" in first:
+        return first, rest
+    return None, src
 
 
 def clientKeys(source, host=None, port=None, hosts=None):
@@ -343,18 +373,15 @@ def clientKeys(source, host=None, port=None, hosts=None):
     :returns: JSON keys
     :rtype: :obj:`list` <:obj:`str`>
     """
-    src = source.strip()
-    if src.lower().startswith("tango://"):
-        src = src[8:]
-    first, sep, rest = src.partition("/")
-    if sep and ":" in first:
-        tangohosts = [splitHostPort(first)]
+    tangohost, rest = splitClientSource(source)
+    src = "%s/%s" % (tangohost, rest) if tangohost else rest
+    if tangohost:
+        tangohosts = [splitHostPort(tangohost)]
     else:
         # Sardana keys have the tango host
         tangohosts = [(hst, prt or "10000")
                       for hst, prt in [(host, port)] + list(hosts or [])
                       if hst]
-        rest = src
     names = []
     for hostname, hport in tangohosts:
         hsts = [hostname]
@@ -362,10 +389,13 @@ def clientKeys(source, host=None, port=None, hosts=None):
             # the short and the full host name
             short = shortHost(hostname)
             hsts.append(short)
-            try:
-                hsts.append(_getfqdn(short))
-            except Exception:
-                pass
+            if short == hostname:
+                # a given full name is not changed, e.g. to a host with
+                # this short name in the local domain
+                try:
+                    hsts.append(_getfqdn(short))
+                except Exception:
+                    pass
         for hst in hsts:
             name = "%s/%s" % (joinHostPort(hst, hport), rest)
             if hst and name not in names:
@@ -394,6 +424,10 @@ def clientKeys(source, host=None, port=None, hosts=None):
             add(head.lower())
     return keys
 
+
+#: (:obj:`float`) time in seconds without direct reads of a device for
+#:    placeholders of the scan, after a failed one
+DEVICE_RETRY_TIME = 60.0
 
 #: (:obj:`list` <:obj:`str`>) attributes of the main values of Sardana pool
 #:    elements, whose values have also the device names as JSON keys
@@ -451,6 +485,11 @@ class TangoSource(DataSource):
         #: (:obj:`set` <:obj:`str`>) JSON keys with values which cannot be
         #:  used, reported once
         self.__warned = set()
+        #: (:obj:`tuple` <`any`>) value of a failed read in the step data
+        self.__placeholder = None
+        #: (:obj:`float`) time of the next direct read after a failed one
+        #:  for a placeholder
+        self.__retrytime = 0
 
     def __str__(self):
         """ self-description
@@ -536,7 +575,9 @@ class TangoSource(DataSource):
         # the default one, and the default tango host, e.g. of the pool
         khost, kport, khosts = None, None, []
         self.__warned = set()
-        if self.clientsources:
+        self.__retrytime = 0
+        if any(splitClientSource(source)[0] is None
+               for source in self.clientsources):
             khost, kport = deviceTangoHost(device, hostname, port)
             # all hosts of TANGO_HOST, e.g. h1:10000,h2:10000
             khosts = [hp for hp in defaultTangoHosts()
@@ -595,21 +636,22 @@ class TangoSource(DataSource):
                     # waiting for the device; the proxy is kept for a read
                     # of the device, which is retried with proxySetup
                     proxy = tango.DeviceProxy(self.device)
+                    # no polled values, as in proxySetup
+                    proxy.set_source(tango.DevSource.DEV)
                     self.__proxy = proxy
                 host = shortHost(proxy.get_db_host())
             except Exception:
                 if ehostname:
-                    host = shortHost(ehostname)
+                    host = shortHost(plainHost(ehostname))
                 else:
                     host = shortHost(defaultTangoHost()[0] or "") or None
         if host and eport and device and client:
-            self.client = "%s:%s/%s/%s" % (
-                host, eport,
-                edevice, name.lower()
+            host = plainHost(host)
+            self.client = "%s/%s/%s" % (
+                joinHostPort(host, eport), edevice, name.lower()
             )
-            self.fullclient = "%s:%s/%s/%s" % (
-                _getfqdn(host), eport,
-                edevice, name.lower()
+            self.fullclient = "%s/%s/%s" % (
+                joinHostPort(_getfqdn(host), eport), edevice, name.lower()
             )
 
     def setDecoders(self, decoders):
@@ -685,6 +727,7 @@ class TangoSource(DataSource):
         :        'decoders': :obj:`str`}
         """
         failed = False
+        self.__placeholder = None
         for js in (self.__localJSON, self.__globalJSON):
             data = js.get("data") if isinstance(js, dict) else None
             if not isinstance(data, dict):
@@ -701,8 +744,11 @@ class TangoSource(DataSource):
                 value = data[name]
                 if value is None or (
                         isinstance(value, float) and math.isnan(value)):
-                    if js is self.__localJSON and name in self.__clientkeys:
-                        failed = True
+                    if js is self.__localJSON:
+                        if name in self.__clientkeys:
+                            failed = True
+                        if self.__placeholder in (None, (None,)):
+                            self.__placeholder = (value,)
                     continue
                 error = None
                 try:
@@ -717,6 +763,8 @@ class TangoSource(DataSource):
                 # sources
                 if js is self.__localJSON and name in self.__clientkeys:
                     failed = True
+                    if self.__placeholder is None:
+                        self.__placeholder = (None,)
                 if self._streams and name not in self.__warned:
                     # once per key, e.g. not at each step
                     self.__warned.add(name)
@@ -725,6 +773,41 @@ class TangoSource(DataSource):
                         "The value of %s cannot be used%s" % (
                             name, ": %s" % error if error else ""))
         return None
+
+    def __readfallback(self, value):
+        """ data of a step with a placeholder of a failed read: the device,
+        which is probably not available, is read once without waiting for
+        it, and after a failure again only after :data:`DEVICE_RETRY_TIME`
+
+        :param value: placeholder, i.e. None or NaN
+        :type value: `any`
+        :returns: dictionary with collected data of the device, or of NaN
+                  if the device cannot be read
+        :rtype: {'rank': :obj:`str`, 'value': any, 'tangoDType': :obj:`str`, \
+        :        'shape': :obj:`list` <int>, 'encoding': :obj:`str`, \
+        :        'decoders': :obj:`str`}
+        """
+        message = "%s/%s cannot be read for a failed scan value of %s" % (
+            self.device, self.member.name, ", ".join(self.clientsources))
+        if PYTANGO_AVAILABLE and time.time() >= self.__retrytime:
+            try:
+                if not self.__proxy:
+                    self.__proxy = ProxyTools.proxySetup(
+                        self.device, streams=self._streams, maxcount=1)
+                if not self.__proxy:
+                    raise DataSourceSetupError("no connection")
+                self.member.getData(self.__proxy)
+                return self.member.getValue(self.__decoders)
+            except Exception as e:
+                # from now, as the read can last until the tango timeout
+                self.__retrytime = time.time() + DEVICE_RETRY_TIME
+                if self._streams:
+                    self._streams.warn(
+                        "TangoSource::getData() - %s: %s" % (message, str(e)))
+        if value is None:
+            # no value to write
+            raise DataSourceSetupError(message)
+        return self._getJSONData(["value"], None, {"data": {"value": value}})
 
     def __connect(self):
         """ connects the device, with a clear error, e.g. of a datasource
@@ -774,6 +857,8 @@ class TangoSource(DataSource):
             res = self.__clientdata(names)
             if res is not None:
                 return res
+            if self.__placeholder is not None:
+                return self.__readfallback(self.__placeholder[0])
         elif self.client:
             res = self.__tryclient(self.fullclient)
             if res is not None:

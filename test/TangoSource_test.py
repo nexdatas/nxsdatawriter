@@ -28,6 +28,7 @@ import struct
 import binascii
 import time
 import json
+import math
 
 try:
     import tango
@@ -325,6 +326,91 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         self.assertEqual(self.value(ds, {self.OWN: None}, {self.POOL: 3.0}),
                          3.0)
 
+    def test_placeholder_of_failed_device(self):
+        # the device not available as well: one short read, then NaN, and
+        # the next read after a minute
+        streams = MagicMock()
+        ds = self.source(streams=streams)
+        member = self.member.return_value
+        member.getData.side_effect = RuntimeError("timeout")
+        nan = {self.POOL: float("nan")}
+        now = time.time()
+        with patch("nxswriter.TangoSource.time.time") as tm:
+            for delay, read in ((0, True), (1, False), (59, False),
+                                (61, True), (62, False)):
+                with self.subTest(delay=delay):
+                    tm.return_value = now + delay
+                    self.assertTrue(math.isnan(self.value(ds, nan)))
+                    self.assertEqual(member.getData.called, read)
+            # no value to write: an error, but without waiting
+            with self.assertRaises(DataSourceSetupError):
+                self.value(ds, {self.POOL: None})
+            self.assertFalse(member.getData.called)
+            # NaN of the own key
+            self.assertTrue(math.isnan(
+                self.value(ds, {self.POOL: None, self.OWN: float("nan")})))
+            # a scan value is still taken
+            self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+            # the device is available again
+            member.getData.side_effect = None
+            tm.return_value = now + 130
+            self.assertEqual(self.value(ds, nan), 7)
+        # never waited for the device
+        self.proxy_setup.assert_not_called()
+        self.assertEqual(streams.warn.call_count, 2)
+
+    def test_placeholder_without_proxy(self):
+        # one ping of a device which is not connected
+        self.device_proxy.side_effect = RuntimeError("no database")
+        self.proxy_setup.return_value = None
+        ds = self.source()
+        for _ in range(3):
+            self.assertTrue(math.isnan(
+                self.value(ds, {self.POOL: float("nan")})))
+        self.assertEqual(self.proxy_setup.call_count, 1)
+        self.assertEqual(self.proxy_setup.call_args[1]["maxcount"], 1)
+
+    def test_full_host_of_other_domain(self):
+        # not the host with the same short name in the local domain
+        keys = clientKeys("exp1.other.org:10000/motor/ctrl/1/position")
+        self.assertIn(
+            "tango://exp1.other.org:10000/motor/ctrl/1/position", keys)
+        self.assertFalse(any("exp1.desy.de" in key for key in keys))
+        # a short name as before
+        keys = clientKeys("exp1:10000/motor/ctrl/1/position")
+        self.assertIn(
+            "tango://exp1.desy.de:10000/motor/ctrl/1/position", keys)
+
+    def test_ipv6_hostname(self):
+        # the hostname of the device in brackets
+        xml = self.XML.replace("hostname='haspp08mono'",
+                               "hostname='[fd00::1]'").replace(
+            "source='haspp08mono:10000/", "source='")
+        for dbhost in ("fd00::1", "[fd00::1]", RuntimeError("no proxy")):
+            with self.subTest(dbhost=dbhost):
+                self.device_proxy.return_value.get_db_host.side_effect = \
+                    [dbhost]
+                with patch.dict(os.environ, {"TANGO_HOST": "other:10000"}):
+                    ds = self.source(xml)
+                self.assertEqual(
+                    ds.device, "[fd00::1]:10000/p08/eurotherm2604/01")
+                self.assertEqual(self.value(ds, {
+                    "tango://[fd00::1]:10000/expchan/tangoattributectctrl/"
+                    "35/value": 5}), 5)
+                # the own key
+                self.assertEqual(ds.client, "[fd00::1]:10000/p08/"
+                                 "eurotherm2604/01/temperature")
+                self.assertEqual(ds.fullclient, ds.client)
+
+    def test_default_hosts_only_if_needed(self):
+        with patch("nxswriter.TangoSource.defaultTangoHosts",
+                   return_value=[("haspp08mono", "10000")]) as dth:
+            self.source()
+            dth.assert_not_called()
+            self.source(self.XML.replace(
+                "source='haspp08mono:10000/", "source='"))
+            dth.assert_called()
+
     def test_no_extra_proxy_without_client(self):
         # a __CLIENT__ datasource without a client tag and a failed proxy:
         # the hostname as before, no further connection
@@ -518,6 +604,9 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         # the proxy of the database host is used for the read
         ds = self.source()
         self.assertEqual(self.device_proxy.call_count, 1)
+        # no polled values
+        self.device_proxy.return_value.set_source.assert_called_once_with(
+            TangoSourceModule.tango.DevSource.DEV)
         self.assertEqual(self.value(ds, {}), 7)
         self.proxy_setup.assert_not_called()
         self.assertEqual(self.device_proxy.call_count, 1)
