@@ -280,6 +280,90 @@ class TangoSourceClientSourceTest(unittest.TestCase):
         clientKeys("haspp08mono:10000/a/b/c/e")
         self.socket.getfqdn.assert_not_called()
 
+    def test_client_group_without_hostname(self):
+        # __CLIENT__ with a port and no hostname: the default tango host
+        with patch.dict(os.environ, {"TANGO_HOST": "haspp08mono:10000"}):
+            ds = self.source(self.XML.replace("hostname='haspp08mono' ", ""))
+        self.assertEqual(ds.client, "haspp08mono:10000/p08/eurotherm2604/"
+                         "01/temperature")
+        self.assertEqual(self.value(ds, {self.OWN: 17}), 17)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+
+    def test_device_key_of_value_attributes_only(self):
+        # the device key is the value of the pool element, not of other
+        # attributes
+        device = self.POOL.rpartition("/")[0]
+        ds = self.source(self.XML.replace("35/Value", "35/IntegrationTime"))
+        self.assertEqual(self.value(ds, {device: 1234}), 7)
+        self.assertTrue(self.member.return_value.getData.called)
+        self.assertEqual(
+            self.value(ds, {device: 1234, device + "/integrationtime": 0.1}),
+            0.1)
+        for attr in ("Value", "Position"):
+            self.assertIn(device, clientKeys(self.POOL.replace(
+                "value", attr)))
+        self.assertNotIn(device, clientKeys(self.POOL.replace(
+            "value", "IntegrationTime")))
+
+    def test_failed_step_not_global(self):
+        # a failed read of the step: the device, not the older global value
+        ds = self.source()
+        self.assertEqual(
+            self.value(ds, {self.POOL: float("nan")}, {self.POOL: 1.0}), 7)
+        self.assertTrue(self.member.return_value.getData.called)
+        self.assertEqual(self.value(ds, {self.POOL: None}, {self.OWN: 1.0}),
+                         7)
+
+    def test_source_and_device_without_host(self):
+        # neither the source nor the device has a host: the default host
+        xml = self.XML.replace(
+            "hostname='haspp08mono' port='10000' ", "").replace(
+                "source='haspp08mono:10000/", "source='")
+        with patch.dict(os.environ, {"TANGO_HOST": "haspp08mono:10000"}):
+            ds = self.source(xml)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 5)
+        self.assertFalse(self.member.return_value.getData.called)
+        # another tango host
+        with patch.dict(os.environ, {"TANGO_HOST": "haspp08other:10000"}):
+            ds = self.source(xml)
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 7)
+
+    def test_hostname_without_port(self):
+        # the device of the default tango host is read: its keys
+        xml = self.XML.replace(" port='10000'", "").replace(
+            "source='haspp08mono:10000/", "source='")
+        with patch.dict(os.environ, {"TANGO_HOST": "haspp08other:10000"}):
+            ds = self.source(xml)
+        self.assertEqual(ds.device, "p08/eurotherm2604/01")
+        self.assertEqual(self.value(ds, {self.POOL: 5}), 7)
+        other = self.POOL.replace("haspp08mono", "haspp08other")
+        self.assertEqual(self.value(ds, {other: 6}), 6)
+
+    def test_unusable_value_next_key(self):
+        # a value which cannot be used: the next key
+        streams = MagicMock()
+        ds = self.source(streams=streams)
+        self.assertEqual(self.value(ds, {self.POOL: {"a": 1}, self.OWN: 17}),
+                         17)
+        self.assertFalse(self.member.return_value.getData.called)
+        self.assertTrue(streams.warn.called)
+
+    def test_error_without_scan_value(self):
+        self.proxy_setup.return_value = None
+        ds = self.source()
+        with self.assertRaises(DataSourceSetupError) as cm:
+            self.value(ds, {})
+        self.assertIn("no scan value", str(cm.exception))
+
+    def test_failed_fqdn_not_cached(self):
+        _getfqdn.cache_clear()
+        names = iter(["haspp08x", "haspp08x.desy.de"])
+        self.socket.getfqdn.side_effect = lambda host: next(names)
+        # a failed lookup is tried again, a found name is cached
+        self.assertEqual(_getfqdn("haspp08x"), "haspp08x")
+        self.assertEqual(_getfqdn("haspp08x"), "haspp08x.desy.de")
+        self.assertEqual(_getfqdn("haspp08x"), "haspp08x.desy.de")
+
 
 class TangoSourceTest(unittest.TestCase):
 

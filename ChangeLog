@@ -1,6 +1,7 @@
 2026-12-31 Jan Kotanski <jankotan@gmail.com>
 	* add the client tag of TANGO datasources, i.e. <client source="..."/>: a value of a scan with the key of the client source, e.g. of the Sardana pool element reading the same attribute, otherwise the device is read directly, e.g. at INIT or FINAL
 	* client sources: the values of the step data before the global data, the device name without the attribute and the host of the device for sources without a host as keys, placeholders of failed reads (None, NaN) skipped, a warning for values which cannot be used, the device connected only when it is read and without a tango group
+	* client sources: the device name without the attribute only for value attributes (value, position), keys of sources without a host and of devices without a host or port with the default tango host, i.e. of the device which is read, no global value after a failed read of the step, the next key after a value which cannot be used, the client keys of __CLIENT__ datasources without hostname, a clear error without a scan value, full host names cached for an hour and failed lookups not cached
 	* tagged as 3.28.0
 
 2026-12-21 Jan Kotanski <jankotan@gmail.com>
